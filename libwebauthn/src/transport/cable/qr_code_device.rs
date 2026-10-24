@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{NonZeroScalar, SecretKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -163,12 +163,12 @@ impl CableQrCodeDevice {
         store: Option<Arc<dyn CableKnownDeviceInfoStore>>,
         transports: CableTransports,
     ) -> Result<Self, CableError> {
-        let private_key_scalar = NonZeroScalar::random(&mut OsRng);
+        let private_key_scalar = crate::p256_keys::random_nonzero_scalar(&mut OsRng);
         let private_key = SecretKey::from(private_key_scalar);
         let public_key: [u8; 33] = private_key
             .public_key()
             .as_affine()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .try_into()
             .map_err(|_| CableError::InvalidKey)?;

@@ -104,6 +104,7 @@ compile_error!(
 pub mod fido;
 pub mod management;
 pub mod ops;
+mod p256_keys;
 pub mod pin;
 pub mod proto;
 pub mod transport;

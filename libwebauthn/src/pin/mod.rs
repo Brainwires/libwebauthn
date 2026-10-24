@@ -23,8 +23,8 @@ use hkdf::Hkdf;
 use hmac::Mac;
 use icu_normalizer::ComposingNormalizerBorrowed;
 use p256::{
-    ecdh::EphemeralSecret, elliptic_curve::sec1::FromEncodedPoint, EncodedPoint,
-    PublicKey as P256PublicKey,
+    elliptic_curve::sec1::{FromSec1Point, ToSec1Point},
+    PublicKey as P256PublicKey, Sec1Point, SecretKey,
 };
 use rand::{rngs::OsRng, thread_rng, Rng, SeedableRng};
 use sha2::{Digest, Sha256};
@@ -35,6 +35,7 @@ pub mod persistent_token;
 use persistent_token::recognize_authenticator;
 
 use crate::{
+    p256_keys::random_secret_key,
     proto::{
         ctap2::{Ctap2, Ctap2ClientPinRequest, Ctap2GetInfoResponse, Ctap2PinUvAuthProtocol},
         CtapError,
@@ -108,7 +109,7 @@ pub trait PinUvAuthProtocol: Send + Sync {
 }
 
 trait ECPrivateKeyPinUvAuthProtocol {
-    fn private_key(&self) -> &EphemeralSecret;
+    fn private_key(&self) -> &SecretKey;
     fn public_key(&self) -> &P256PublicKey;
     fn kdf(&self, bytes: &[u8]) -> Result<Vec<u8>, PlatformError>;
 }
@@ -124,7 +125,7 @@ trait ECDHPinUvAuthProtocol {
 }
 
 pub struct PinUvAuthProtocolOne {
-    private_key: EphemeralSecret,
+    private_key: SecretKey,
     public_key: P256PublicKey,
 }
 
@@ -140,9 +141,9 @@ impl PinUvAuthProtocolOne {
             // For testing only!!
             // We need a deterministic, seedable RNG to be able to "predict" crypto-operations
             let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-            EphemeralSecret::random(&mut rng)
+            random_secret_key(&mut rng)
         } else {
-            EphemeralSecret::random(&mut OsRng)
+            random_secret_key(&mut OsRng)
         };
         let public_key = private_key.public_key();
         Self {
@@ -153,7 +154,7 @@ impl PinUvAuthProtocolOne {
 }
 
 impl ECPrivateKeyPinUvAuthProtocol for PinUvAuthProtocolOne {
-    fn private_key(&self) -> &EphemeralSecret {
+    fn private_key(&self) -> &SecretKey {
         &self.private_key
     }
 
@@ -214,8 +215,10 @@ where
             );
             PlatformError::CryptoError(String::from("pin/uv crypto operation failed"))
         })?;
-        let encoded_point = EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);
-        let Some(peer_public_key) = P256PublicKey::from_encoded_point(&encoded_point).into() else {
+        let encoded_point = Sec1Point::from_affine_coordinates(x.into(), y.into(), false);
+        let Some(peer_public_key) =
+            Option::<P256PublicKey>::from(P256PublicKey::from_sec1_point(&encoded_point))
+        else {
             error!("Failed to parse public key.");
             return Err(PlatformError::CryptoError(String::from(
                 "pin/uv crypto operation failed",
@@ -224,7 +227,10 @@ where
 
         // Calculate xY, the shared point. (I.e. the scalar-multiplication of the peer’s point, Y, with the
         // local private key agreement key.)
-        let shared = self.private_key().diffie_hellman(&peer_public_key);
+        let shared = p256::ecdh::diffie_hellman(
+            self.private_key().to_nonzero_scalar(),
+            peer_public_key.as_affine(),
+        );
 
         // Return kdf(Z).
         self.kdf(shared.raw_secret_bytes().as_bytes())
@@ -232,7 +238,7 @@ where
 
     /// getPublicKey()
     fn get_public_key(&self) -> Result<cose::PublicKey, PlatformError> {
-        let point = EncodedPoint::from(self.public_key());
+        let point = self.public_key().to_sec1_point(false);
         let x_bytes = point.x().ok_or_else(|| {
             error!("Public key is the identity point");
             PlatformError::CryptoError("public key is the identity point".into())
@@ -324,7 +330,7 @@ impl PinUvAuthProtocol for PinUvAuthProtocolOne {
 }
 
 pub struct PinUvAuthProtocolTwo {
-    private_key: EphemeralSecret,
+    private_key: SecretKey,
     public_key: P256PublicKey,
 }
 
@@ -340,9 +346,9 @@ impl PinUvAuthProtocolTwo {
             // For testing only!!
             // We need a deterministic, seedable RNG to be able to "predict" crypto-operations
             let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-            EphemeralSecret::random(&mut rng)
+            random_secret_key(&mut rng)
         } else {
-            EphemeralSecret::random(&mut OsRng)
+            random_secret_key(&mut OsRng)
         };
         let public_key = private_key.public_key();
         Self {
@@ -353,7 +359,7 @@ impl PinUvAuthProtocolTwo {
 }
 
 impl ECPrivateKeyPinUvAuthProtocol for PinUvAuthProtocolTwo {
-    fn private_key(&self) -> &EphemeralSecret {
+    fn private_key(&self) -> &SecretKey {
         &self.private_key
     }
 
@@ -684,6 +690,87 @@ mod tests {
             x: Bytes::from_slice(x).unwrap(),
             y: Bytes::from_slice(y).unwrap(),
         })
+    }
+
+    // Known-answer tests for the PIN/UV auth protocol ECDH + KDF.
+    //
+    // The peer is RFC 5903 section 8.1's responder public key (g^r). Under
+    // `cfg(test)` both protocols draw their key-agreement key from
+    // `StdRng::seed_from_u64(42)`, so the local public key and the shared secret
+    // are fixed. The expected values were produced by libwebauthn 0.10.0 on
+    // p256 0.13 and checked independently outside Rust: Z as RFC 5903's
+    // responder scalar r times the seeded public key, then SHA-256 and HKDF
+    // over Z. A change of elliptic-curve backend must keep them byte-identical.
+    const RFC5903_PEER_X: &str = "d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63";
+    const RFC5903_PEER_Y: &str = "56fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab";
+    // RFC 5903 section 8.1's shared x-coordinate (Z), for the KDF-only vectors.
+    const RFC5903_Z: &str = "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de";
+    const SEEDED_X: &str = "d48da173323c384d4e7ac8ea25c973ddf80fd6c28ae40b97703c651a8b4005d0";
+    const SEEDED_Y: &str = "4a6a5712f811db230a056df9d954dce56bea806d6439d7a4a64c8337ce195b63";
+    // kdf(Z) of protocol one, SHA-256(Z), with Z = ECDH(seeded key, RFC 5903 g^r).
+    const PROTO_ONE_SHARED: &str =
+        "7032a7fa75cf92ec1fb1b0434e96e9696482de0109e9283b5c556fcb841607b9";
+    // kdf(Z) of protocol two: HKDF-SHA-256 "CTAP2 HMAC key" || "CTAP2 AES key".
+    const PROTO_TWO_SHARED: &str = "7730c6d3831bcab64aecbd1a2401a8260bcc583882a8988234d9ac907d6925254d6127d0c49d1b8dc24d825cb401a5fc8b1791075bdcf04574e9fa4b1f12afa4";
+    const PROTO_ONE_KDF_RFC5903_Z: &str =
+        "0519dc09b36efad1d00aef1d5b53b100202eb910b5de0dede75f190a357a367d";
+    const PROTO_TWO_KDF_RFC5903_Z: &str = "b9111d382554aa6ba0a8704b14ba83e59260204b3ed2e08bf1c887602f9d463641c8213da7d845552c23da07f946f6fe28951e81f62e2103043af94b29fe1b18";
+
+    fn rfc5903_peer_key() -> cose::PublicKey {
+        make_peer_key(
+            &hex::decode(RFC5903_PEER_X).unwrap(),
+            &hex::decode(RFC5903_PEER_Y).unwrap(),
+        )
+    }
+
+    fn cose_xy(key: &cose::PublicKey) -> (String, String) {
+        let cose::PublicKey::EcdhEsHkdf256Key(key) = key else {
+            panic!("expected an EcdhEsHkdf256Key");
+        };
+        (hex::encode(key.x.as_bytes()), hex::encode(key.y.as_bytes()))
+    }
+
+    #[test]
+    fn pin_protocol_one_ecdh_kdf_known_answer() {
+        let proto = PinUvAuthProtocolOne::new();
+        let (public_key, shared) =
+            PinUvAuthProtocol::encapsulate(&proto, &rfc5903_peer_key()).unwrap();
+        assert_eq!(
+            cose_xy(&public_key),
+            (SEEDED_X.to_string(), SEEDED_Y.to_string())
+        );
+        assert_eq!(hex::encode(shared), PROTO_ONE_SHARED);
+    }
+
+    #[test]
+    fn pin_protocol_two_ecdh_kdf_known_answer() {
+        let proto = PinUvAuthProtocolTwo::new();
+        let (public_key, shared) =
+            PinUvAuthProtocol::encapsulate(&proto, &rfc5903_peer_key()).unwrap();
+        assert_eq!(
+            cose_xy(&public_key),
+            (SEEDED_X.to_string(), SEEDED_Y.to_string())
+        );
+        assert_eq!(hex::encode(shared), PROTO_TWO_SHARED);
+    }
+
+    #[test]
+    fn pin_protocol_kdf_known_answer() {
+        let z = hex::decode(RFC5903_Z).unwrap();
+        let one = PinUvAuthProtocolOne::new();
+        assert_eq!(hex::encode(one.kdf(&z).unwrap()), PROTO_ONE_KDF_RFC5903_Z);
+        let two = PinUvAuthProtocolTwo::new();
+        assert_eq!(hex::encode(two.kdf(&z).unwrap()), PROTO_TWO_KDF_RFC5903_Z);
+    }
+
+    #[test]
+    fn ecdh_rejects_point_off_curve() {
+        let proto = PinUvAuthProtocolTwo::new();
+        let mut y = hex::decode(RFC5903_PEER_Y).unwrap();
+        y[31] ^= 1;
+        let key = make_peer_key(&hex::decode(RFC5903_PEER_X).unwrap(), &y);
+        let result = PinUvAuthProtocol::encapsulate(&proto, &key);
+        assert!(matches!(result, Err(PlatformError::CryptoError(_))));
     }
 
     #[test]

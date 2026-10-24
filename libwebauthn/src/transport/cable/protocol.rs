@@ -700,7 +700,7 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
     use rand::rngs::OsRng;
 
     #[derive(Debug, Default)]
@@ -740,11 +740,11 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_signature_does_not_evict() {
-        let client_private_key = NonZeroScalar::random(&mut OsRng);
-        let authenticator_secret = SecretKey::random(&mut OsRng);
+        let client_private_key = crate::p256_keys::random_nonzero_scalar(&mut OsRng);
+        let authenticator_secret = crate::p256_keys::random_secret_key(&mut OsRng);
         let authenticator_public_key = authenticator_secret
             .public_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
 

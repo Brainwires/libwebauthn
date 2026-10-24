@@ -6,3 +6,5 @@ members = ["libwebauthn", "libwebauthn-tests"]
 [patch.crates-io]
 trussed = { git = "https://github.com/trussed-dev/trussed.git", rev = "024e0eca5fb7dbd2457831f7c7bffe4341e08775" }
 trussed-staging = { git = "https://github.com/trussed-dev/trussed-staging.git", rev = "7922d67e9637a87e5625aaff9e5111f0d4ec0346" }
+# Brainwires fork: snow 0.10.0 on p256 0.14 (RUSTSEC-2026-0387, crypto-bigint 0.5).
+snow = { git = "https://github.com/Brainwires/snow.git", rev = "9cc3cc0613f63338e862fc933bed45ccdf690b3e" }

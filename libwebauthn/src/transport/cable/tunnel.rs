@@ -187,7 +187,6 @@ pub(crate) async fn connect(
 mod tests {
     use super::*;
     use crate::transport::cable::known_devices::{ClientPayload, ClientPayloadHint};
-    use p256::NonZeroScalar;
     use rand::rngs::OsRng;
     use serde_bytes::ByteBuf;
 
@@ -207,7 +206,7 @@ mod tests {
         CableTunnelConnectionType::QrCode {
             routing_id: "aabbcc".to_string(),
             tunnel_id: "00112233445566778899aabbccddeeff".to_string(),
-            private_key: NonZeroScalar::random(&mut OsRng),
+            private_key: crate::p256_keys::random_nonzero_scalar(&mut OsRng),
         }
     }
 
